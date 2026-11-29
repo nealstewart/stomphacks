@@ -34,6 +34,7 @@ Each effect slot gets a pre-allocated SDRAM delay buffer described by a 3-word (
 
 * **How we know `705,600` bytes is the slot size**: Stock 4-second delays (`Delay`, `Hold Delay`, `Ping-Pong Delay`) index `4 * D` bytes inside `[dd[0], dd[1])` at 44.1 kHz, up to $D_{\max} = (4000 \times 441) / 10 = 176{,}400$ samples (`705,600` bytes), wrapping against `dd[1]` and `dd[2]`.
 * **Confirmed DIY usage on hardware**:
+  * **Full slot (`~705,536` bytes / `705,600`-byte limit)** — an 8x8 modulated Hadamard FDN reverb with 6-stage all-pass diffusion and stereo pre-delay (`+64`-byte L1D skew pads across 16 ring buffers) verified on MS-70CDR+ firmware `1.20`.
   * **~512 KB (`524,352`–`524,544` bytes)** — stereo `2 × 65,536`-sample `float32` ring buffers with `+64`-byte cache skew (~1.49 s stereo @ 44.1 kHz), leaving ~181 KB free below the `705,600`-byte limit.
   * Smaller tested sizes include `32,768` B (`2 × 4,096` float32 stereo pitch buffers) and `164,480` B (~160.6 KB multi-line stereo reverb).
   * A safe DIY cap is **`529,200` bytes** (3.0 s mono / 1.5 s stereo @ 44.1 kHz), which leaves a full 1.0 s (`176,400` B) margin.

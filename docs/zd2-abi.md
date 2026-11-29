@@ -173,7 +173,7 @@ write a handler by hand.
 | ctx+32 (word 8) | float *ramp_buf | 16-word (`64 B`) per-sample float32 ramp values for the current block (reads zeros when no ramp is active; adjacent live firmware state begins at `+64`, never write past `+64`). |
 | ctx+36 (word 9) | int32_t **lfo_ramp_dst | Per-sample Q31 fixed-point ramp target pointer (`*ctx[9]`), driven by `ctx[5]`/`ctx[6]`. Paired with `ctx[10]`; read by 39 of 149 stock effects (LFO/modulation effects). |
 | ctx+40 (word 10) | int32_t *lfo_ramp_buf | 16-word (`64 B`) per-sample Q31 ramp values for the current block, streamed inside the 16-sample LFO loop of modulation effects (`AUTOPN_C`, `CHORUS_C`, `PHASER_C`, `STONEPHA`, `DUOTREM`, etc.). |
-| ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms for a note division at the pedal's global BPM, clamped to max_ms (see BPM sync note indices below; e.g. note_idx = 6 is a 1/4 note). |
+| ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms for a note division at the pedal's global BPM, clamped to max_ms (see BPM sync note indices below; e.g. note_idx = 6 is a 1/4 note). Confirmed on hardware (MS-70CDR+ 1.20). |
 | ctx+160 (word 40) | get_param(obj, index) | Return the current UI value of parameter-table entry index. First argument is instance[0]. Confirmed on hardware. |
 | ctx+172 (word 43) | memcpy(dst, src, nbytes) | init uses it to copy the effect's ROM coefficient defaults into the live table. Confirmed on hardware. |
 | ctx+176 (word 44) | memset(dst, val, nbytes) | init uses it to zero the per-instance state area. Confirmed on hardware. |
@@ -285,7 +285,12 @@ extra manifest flag required):
 C edit handlers compile into `.text` inside `kernel_c.obj`, separate from the
 `.audio` section (and outside the sliced `Fx_SFX_<Sym>` symbol when
 `kernel_section` is `"text"`), so SAFE-DSP checks on the audio kernel remain
-unchanged.
+unchanged. Custom C edit handlers (`SH_EDIT_*` / `SH_BIND_EDIT` via `ctx+160`), host
+ramps and smoothing (`ctx+12` `ramp` for `OnOff` bypass, `ctx+16` `smooth` for
+`stock_vol` glide), host time/BPM-sync APIs (`ctx+136` `note_to_ms` /
+`sh_note_to_ms`, `"bpm_sync": true`, and `time_sync`/`lfo_sync` subdivisions),
+`kernel_section: "text"`, `allow_stack: true`, and `LATCH`/`UNLATCH` footswitch
+modes are all confirmed on hardware (MS-70CDR+ firmware `1.20`).
 
 ## BPM sync note indices (ctx+136)
 

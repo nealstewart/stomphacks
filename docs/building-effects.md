@@ -95,6 +95,7 @@ The less common keys:
 | Key | What it does |
 |---|---|
 | values: ["A", "B"] | (on a param) Makes the knob a selector: the pedal renders these labels instead of an integer. 5 chars or less displays fully. The wfsplit/wfswap/wfmerge manifests show it in use. |
+| bpm_sync: true | (on a param) Sets bit `0x20` on the parameter entry so the firmware re-invokes its edit handler whenever the pedal's global BPM changes (use with a custom C edit handler + `sh_note_to_ms`). |
 | kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 16 KB. |
 | allow_stack: true | Let the kernel use the stack and callee-saved registers. Stock-precedented. Calls are still banned, and this needs opt_for_space: null, because any -ms level makes the compiler CALL a save helper. |
 | opt_for_space: 3 | The default. Plain -O2 (null) unrolls hard, and a kernel can quintuple in size and blow the .audio budget. |
@@ -160,25 +161,139 @@ rather than bypasses something: the validation build was a bus merger whose
 footswitch picks between two effect groups, so UNLATCH gives
 hold-one-group, release-for-the-other switching.
 
+## Custom C edit handlers
+
+By default, the cleanroom scaffold generates an assembly edit handler for each
+knob that scales `0..max` linearly to `0.0..1.0` in `coeff[slot]`. When a knob
+needs non-linear scaling, multi-slot updates, or host BPM sync (`"bpm_sync":
+true`), you can write its edit handler directly in your `.c` file — no extra
+manifest key is required:
+
+* **Naming convention:** The generated `build/sh_params.h` defines
+  `SH_EDIT_<NAME>` for every parameter using the exact same uppercased,
+  sanitized identifier convention as `SH_PARAM_<NAME>` (e.g. a `"Time"` knob
+  gets `SH_PARAM_TIME` and `SH_EDIT_TIME`, which expands to `Aw_P<k>_edit_c`).
+* **Automatic discovery:** After `cl6x` compiles `kernel_c.obj`,
+  `tools/zd2_make_effect.py` scans its symbol table; any parameter whose
+  `Aw_P<k>_edit_c` symbol is defined is automatically wired through an assembly
+  trampoline that fetches the raw click via `ctx+160` (`get_param`) and calls
+  your C handler `(int click, float *coeff, void **ctx, int slot)`.
+* **Sharing one helper across multiple knobs:** If two knobs (such as `Time L`
+  and `Time R`) need the same logic, write one `static void edit_time(int
+  click, float *coeff, void **ctx, int slot)` helper and bind both generated
+  hooks to it:
+  ```c
+  SH_BIND_EDIT(SH_EDIT_TIME_L, edit_time)
+  SH_BIND_EDIT(SH_EDIT_TIME_R, edit_time)
+  ```
+* **BPM-sync helper (`sh_note_to_ms`):** Calls the firmware's `ctx+136`
+  `note_to_ms(note_idx, max_ms)` function and returns `1..max_ms`, or `0` if
+  the host pointer is `NULL` or the result is out of range—so your handler can
+  fall back to a safe default instead of writing an invalid delay length.
+
+See [zd2-abi.md](zd2-abi.md#custom-c-edit-handlers-and-bpm_sync) for the full
+contract, note-division index table, and register rules.
+
+## Time and BPM sync
+
+To sync a delay time or modulation rate to the pedal's global BPM:
+
+* **In `manifest.json`:** Set `"bpm_sync": true` on the parameter so the
+  firmware sets bit `0x20` on its table entry and re-invokes its edit handler
+  whenever global BPM changes (not only when the user turns the knob).
+* **In your `.c` edit handler:** Define `SH_EDIT_<NAME>` and call
+  `sh_note_to_ms(ctx, note_idx, max_ms)` (a fail-closed wrapper around
+  `ctx+136`), which returns the integer duration in ms (`1..max_ms`) for a
+  zero-based note index (`0` = `1/16`, `3` = `1/8`, `6` = `1/4`, `7` = `1/4.`,
+  up to `22` = `1/4 x16`), or `0` if unavailable.
+* **Single-knob ms + sync pattern:** Map `0..ms_clicks` linearly to
+  `min_ms..max_ms`, and clicks above `ms_clicks` to `note_idx = click -
+  (ms_clicks + 1)`, falling back to a default ms value if `sh_note_to_ms`
+  returns `0`:
+
+```json
+{ "name": "Time", "max": 687, "default": 300, "bpm_sync": true,
+  "values_after": 680, "labels": ["1/16","1/8T","1/16.","1/8","1/4T","1/8.","1/4","1/4."] }
+```
+
+```c
+void SH_EDIT_TIME(int click, float *coeff, void **ctx, int slot) {
+    float ms = 300.0f;
+    if (click <= 680) {
+        ms = 20.0f + (float)click;
+    } else {
+        int synced = sh_note_to_ms(ctx, click - 681, 700);
+        ms = (synced > 0) ? (float)synced : 500.0f;
+    }
+    coeff[slot] = ms;   /* read in SH_AUDIO_FN as coef[SH_PARAM_TIME] */
+}
+```
+
+See [zd2-abi.md](zd2-abi.md#bpm-sync-note-indices-ctx136) for the complete
+note-index and LCD glyph table.
+
+## LFOs and modulation
+
+Because `sinf`/`cosf` compile into banned runtime calls, modulation effects
+generate LFOs inline inside the kernel:
+
+* **Self-contained phase accumulator:** Store `float phase` in `instance[2]`
+  (`state_bytes`), advance it by `freq_hz / 44100.0f` per sample (wrapping in
+  `[0, 1)`), and shape it with a call-free waveform (triangle, parabolic sine,
+  or Bhaskara/cubic approximation). For multi-phase chorus/phasers, derive
+  `120°`/`240°` or quadrature outputs from one `(sin, cos)` pair.
+* **BPM-synced LFOs:** Use `"bpm_sync": true` and `sh_note_to_ms(ctx, note_idx,
+  max_ms)` in the rate knob's C edit handler to convert the synced period in ms
+  to `freq_hz = 1000.0f / ms` (or store the normalized phase increment in
+  `coeff[slot]`).
+* **Host Q31 LFO ramps (`ctx[5]`/`ctx[9]`/`ctx[10]`):** Stock modulation
+  effects sometimes stream Q31 ramps from `ctx+40`; for DIY kernels, keeping
+  the LFO accumulator in `instance[2]` is simpler, avoids host ramp-slot
+  dependencies, and is confirmed on hardware.
+
+## External SDRAM delay buffers
+
+`instance[2]` is for small per-instance scalar and filter state (`192` bytes
+proven floor). Delay lines, reverbs, pitch shifters, and loopers use the
+external SDRAM buffer at `instance[3]` (`705,600`-byte slot limit on the
+16-bit EMIFB bus):
+
+* **Always validate `instance[3]` first:** Read `dd = (const uint32_t *)instance[3]`
+  and verify `dd != NULL`, `dd[0]` is 4-byte aligned and non-zero, `dd[2] >=
+  NEED_BYTES`, and `dd[1] - dd[0] == dd[2]`; fail closed to silence otherwise.
+* **Use power-of-two ring lengths** with bitmask indexing (`& (N - 1)`) and
+  `+64`-byte (`+16`-float) skew between adjacent buffers to avoid L1D cache-set
+  thrashing.
+
+See [c6745-memory-hierarchy.md](c6745-memory-hierarchy.md) for the full
+C6745 cache/SDRAM layout and confirmed slot sizes (up to the full `705,600`-byte
+slot).
+
 ## The kernel
 
 The generated `build/sh_params.h` defines the macros.
 
 * Signature: `void SH_AUDIO_FN(void **instance, void **ctx)`, called once per
   audio block.
-* The effect bus is `(float *)ctx[1]`, processed IN PLACE: 16 frames of channel
-  A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`). 44.1 kHz, float32.
-* Knob values arrive as floats 0..1 (knob/max) in `coeff[SH_PARAM_<NAME>]`. The
-  exception is a `"curve": "stock_vol"` knob, where the coefficient IS the
-  curved amplitude, 0..1.5.
-* `coeff[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping 0..1.
+* The effect bus is `(float *)ctx[1]` (`SH_CTX_EFF`), processed IN PLACE: 16
+  frames of channel A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`).
+  44.1 kHz, float32.
+* Knob values live in `const float *coef = (const float *)instance[1]` at
+  `coef[SH_PARAM_<NAME>]`: by default `0..1` (`knob/max`), `0..1.5` amplitude
+  for `"curve": "stock_vol"`, or whatever scaled value a custom `SH_EDIT_<NAME>`
+  C handler writes (see [Custom C edit handlers](#custom-c-edit-handlers) and
+  [Time and BPM sync](#time-and-bpm-sync)).
+* `coef[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping `0..1`.
   Mix `dry * (1 - fade) + wet * fade` and bypass is exact and click-free.
-* Per-instance state lives at `instance[2]`, `state_bytes` of it, zeroed at
-  init.
+* Per-instance scalar state lives at `instance[2]`, `state_bytes` of it, zeroed
+  at init, with `SH_STATE_GUARD` written at `SH_STATE_GUARD_WORD` so the
+  kernel can fail closed before `_init` completes.
+* External SDRAM delay/reverb buffers live at `instance[3]` (up to `705,600`
+  bytes per slot; always validate its 3-word header before reading or writing).
 
-Your kernel touches the effect bus and nothing else. Other context slots exist,
-and some of them are live firmware state that will freeze the pedal if you
-write to them. The bus model is not covered here. Do not go poking.
+Beyond `ctx[1]` (and read-only `ctx[0]` `SH_CTX_GTRIN` / `ctx+136` `sh_note_to_ms`
+documented in [zd2-abi.md](zd2-abi.md)), do not touch undocumented context slots:
+several hold live firmware state that will freeze the pedal if written to.
 
 ### The guard prologue, and the output clamp
 
