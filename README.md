@@ -216,6 +216,15 @@ if the pedal misbehaves. Read it before you run any of this.
   walkthrough: the manifest, the kernel rules, what build/REPORT.md proves.
 * [docs/zd2-abi.md](docs/zd2-abi.md) - how effect code talks to the pedal
   firmware: the entry points, the coefficient and state layout, the audio bus.
+* [docs/host-services-examples.md](docs/host-services-examples.md) - fail-closed
+  C specifications and usage examples for the `ctx` host service table.
+* [docs/rtos-execution-model.md](docs/rtos-execution-model.md) - the single-chip
+  TI SYS/BIOS execution tiers, end-to-end ZD2 effect lifecycle (install → boot →
+  runtime → unload), timer-callback threading, and UI/LCD isolation (MS-70CDR+
+  1.20).
+* [docs/c6745-memory-hierarchy.md](docs/c6745-memory-hierarchy.md) - TMS320C6745
+  L1D/L2/EMIFB SDRAM cache behavior, `instance[3]` 705 KB slot limits, and
+  cache-friendly DSP access patterns.
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will

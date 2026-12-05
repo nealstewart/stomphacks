@@ -1,81 +1,123 @@
-# TMS320C6745 Memory & Audio Latency Guide
+# TMS320C6745 Memory and Audio Latency Guide
 
-The Zoom MS Plus pedals (MS-70CDR+, MS-50G+, MS-60B+, MS-200D+, MS-80IR+) run on a **TI TMS320C6745** DSP. Its external SDRAM sits behind a narrow 16-bit bus (**EMIFB**) and two levels of on-chip cache (**L1P / L1D / L2**).
+**Applicability:** Zoom MS Plus series (hardware-verified on MS-70CDR+, firmware `1.20`)
+**Verification status:** `VERIFIED-HW` unless marked `STATIC-ONLY`
+**Scope:** External SDRAM (EMIFB), L1P/L1D/L2 caches, EDMA3, and DSP access patterns
 
-The DSP core can run up to 8 instructions per cycle, while external SDRAM is much slower. **How your effect reads and writes memory—in order vs. jumping around, and at what spacing—decides whether it uses a few percent of the CPU or stalls waiting for RAM.**
+> **NOTE:** Every audio and parameter handler receives `void **instance` as its
+> first argument (see [zd2-abi.md](zd2-abi.md#the-instance)):
+> - `instance[0]` — Host parameter object for `get_param`.
+> - `instance[1]` — Live `float32` coefficient table (`coef[16]`).
+> - `instance[2]` — Per-instance state area (`192` B proven safe floor).
+> - `instance[3]` — Pointer to the slot's 3-word external SDRAM descriptor.
 
-> **Quick reference — `instance` (`void **instance`):** Every audio and parameter handler receives `instance` as its first argument (see [The ZD2 ABI — The instance](zd2-abi.md#the-instance) for full details):
-> - `instance[0]` — Host parameter object (passed to `get_param`)
-> - `instance[1]` — Live `float32` coefficient table (`coef[16]`, knob values & bypass fade)
-> - `instance[2]` — Per-instance state area (`state_bytes`, zeroed at init; proven safe floor `192` B)
-> - `instance[3]` — Pointer to this slot's 3-word external SDRAM delay-buffer descriptor (covered below)
+The Zoom MS Plus pedals run on a **TI TMS320C6745** DSP. External SDRAM sits
+behind a 16-bit bus (**EMIFB**) and two levels of on-chip cache (**L1P / L1D /
+L2**). The DSP core executes up to 8 instructions per cycle, while SDRAM is
+much slower. Memory access order and buffer spacing decide whether an effect
+runs fast or stalls on RAM.
 
 ---
 
 ## 1. External SDRAM: The 16-Bit EMIFB Bus
 
-Unlike the larger TMS320C6747 (which has a 32-bit SDRAM bus), the 176-pin **TMS320C6745** only has a **16-bit external SDRAM bus** (**EMIFB**). The MS-70CDR+ has 8 MB of SDRAM total, and gives each effect slot `705,600` bytes (`176,400` `float32` samples) at `instance[3]`.
+The 176-pin **TMS320C6745** has a **16-bit external SDRAM bus** (**EMIFB**).
+The MS-70CDR+ has 8 MB of SDRAM in total. It allocates `705,600` bytes
+(`176,400` `float32` samples) per effect slot at `instance[3]`.
 
-* **Every `float32` takes two transfers**: A `float32` is 4 bytes (32 bits), so reading or writing one sample in SDRAM takes **two** 16-bit transfers over EMIFB.
-* **Cache-line fills amplify this**: Pulling one 64-byte L1D cache line (16 `float32` samples) takes **32** 16-bit transfers. Pulling one 128-byte L2 cache line (32 `float32` samples) takes **64** 16-bit transfers.
-* **Row hits vs. row misses**: SDRAM is split into banks, rows, and columns.
-  * **Page hit (same row)**: Reading consecutive samples in an already-open row streams at 1 halfword per EMIFB clock after the initial `CAS` delay.
-  * **Page miss (row conflict)**: Jumping to a different row in the same bank forces a **Precharge (`tRP`) → Activate (`tRCD`) → CAS (`CL`)** cycle before any data moves. That adds dozens of stall cycles on top of the transfer itself.
+- **Single `float32` transfer:** One 32-bit float requires **2** 16-bit
+  transfers over EMIFB.
+- **L1D cache-line fill (`64` B):** Pulling 16 `float32` samples requires
+  **32** 16-bit transfers.
+- **L2 cache-line fill (`128` B):** Pulling 32 `float32` samples requires
+  **64** 16-bit transfers.
+- **Page hit (same row):** Consecutive reads in an open SDRAM row stream at
+  1 halfword per EMIFB clock after the initial `CAS` delay.
+- **Page miss (row conflict):** Jumping to a different row in the same bank
+  forces a Precharge (`tRP`) → Activate (`tRCD`) → CAS (`CL`) cycle. Each row
+  conflict adds dozens of stall cycles.
 
-### Per-Slot SDRAM Buffer (`instance[3]`) & Safe Limits
+### 1.1 Per-Slot SDRAM Buffer (`instance[3]`)
 
-Each effect slot gets a pre-allocated SDRAM delay buffer described by a 3-word (`uint32_t[3]`) struct at `instance[3]`:
+Each effect slot receives a pre-allocated SDRAM delay buffer. A 3-word
+(`uint32_t[3]`) descriptor at `instance[3]` defines its bounds:
 
 | Word | Field | Meaning |
 |---|---|---|
-| `dd[0]` | `base_addr` | Start of the slot's SDRAM buffer (4-byte aligned, non-zero) |
-| `dd[1]` | `end_addr` | End of the buffer (`base_addr + size_bytes`) |
-| `dd[2]` | `size_bytes` | Buffer size in bytes (`705,600` B = `176,400` `float32` samples = 4.0 s @ 44.1 kHz) |
+| `dd[0]` | `base_addr` | Start address of the slot SDRAM buffer (4-byte aligned, non-zero). |
+| `dd[1]` | `end_addr` | End address of the buffer (`base_addr + size_bytes`). |
+| `dd[2]` | `size_bytes` | Buffer size in bytes (`705,600` B = `176,400` `float32` samples = 4.0 s at 44.1 kHz). |
 
-* **How we know `705,600` bytes is the slot size**: Stock 4-second delays (`Delay`, `Hold Delay`, `Ping-Pong Delay`) index `4 * D` bytes inside `[dd[0], dd[1])` at 44.1 kHz, up to $D_{\max} = (4000 \times 441) / 10 = 176{,}400$ samples (`705,600` bytes), wrapping against `dd[1]` and `dd[2]`.
-* **Confirmed DIY usage on hardware**:
-  * **Full slot (`~705,536` bytes / `705,600`-byte limit)** — an 8x8 modulated Hadamard FDN reverb with 6-stage all-pass diffusion and stereo pre-delay (`+64`-byte L1D skew pads across 16 ring buffers) verified on MS-70CDR+ firmware `1.20`.
-  * **~512 KB (`524,352`–`524,544` bytes)** — stereo `2 × 65,536`-sample `float32` ring buffers with `+64`-byte cache skew (~1.49 s stereo @ 44.1 kHz), leaving ~181 KB free below the `705,600`-byte limit.
-  * Smaller tested sizes include `32,768` B (`2 × 4,096` float32 stereo pitch buffers) and `164,480` B (~160.6 KB multi-line stereo reverb).
-  * A safe DIY cap is **`529,200` bytes** (3.0 s mono / 1.5 s stereo @ 44.1 kHz), which leaves a full 1.0 s (`176,400` B) margin.
-* **Always validate `instance[3]` first**: Before using `instance[3]`, check all three words and output silence if anything looks wrong. During patch changes or previews, the audio callback can run while pointers aren't ready yet:
-  ```c
-  const uint32_t * restrict dd = (const uint32_t * restrict)instance[3];
-  uintptr_t dbaseAddr = 0u;
-  if (!dd) {
-      ok = 0u;
-  } else {
-      uint32_t b = dd[0], e = dd[1], sz = dd[2];
-      if (b == 0u || (b & 3u) != 0u || sz < NEED_BYTES || e <= b || (uint32_t)(e - b) != sz) {
-          ok = 0u;
-      } else {
-          dbaseAddr = (uintptr_t)b;
-      }
-  }
-  ```
+- **Slot budget:** Stock 4-second delays index up to $D_{\max} = (4000 \times 441) / 10 = 176{,}400$ samples (`705,600` B) inside `[dd[0], dd[1])`. Firmware `1.20` allocates 6 contiguous slots (`4,233,600` B ≈ `4.04 MB` of the 8 MB SDRAM; `STATIC-ONLY`).
+- **Confirmed DIY sizes (`VERIFIED-HW`, MS-70CDR+ `1.20`):**
+  - `705,536` B (full slot): 8×8 modulated Hadamard FDN reverb with 6-stage
+    all-pass diffusion, stereo pre-delay, and `+64`-byte L1D skew pads.
+  - `524,352`–`524,544` B (`~512 KB`): stereo `2 × 65,536`-sample ring buffers
+    with `+64`-byte skew (`~1.49` s stereo), leaving `~181 KB` free.
+  - `164,480` B (`~160.6 KB`): multi-line stereo reverb.
+  - `32,768` B (`32 KB`): `2 × 4,096`-sample stereo pitch buffers.
+- **Recommended DIY cap:** Keep normal designs at or below **`529,200` bytes**
+  (3.0 s mono / 1.5 s stereo) to retain a 1.0 s (`176,400` B) safety margin.
+
+> **CAUTION:** Validate all three words of `instance[3]` before you dereference
+> `dd[0]`. During patch changes or browser live-preview, `Fx_*` can run before
+> slot pointers are valid. Output silence if any check fails.
+
+```c
+const uint32_t * restrict dd = (const uint32_t * restrict)instance[3];
+uintptr_t dbaseAddr = 0u;
+if (!dd) {
+    ok = 0u;
+} else {
+    uint32_t b = dd[0], e = dd[1], sz = dd[2];
+    if (b == 0u || (b & 3u) != 0u || sz < NEED_BYTES || e <= b || (uint32_t)(e - b) != sz) {
+        ok = 0u;
+    } else {
+        dbaseAddr = (uintptr_t)b;
+    }
+}
+```
 
 ---
 
-## 2. The Cache Hierarchy (L1D → L2 → SDRAM)
+## 2. Cache Hierarchy (L1D → L2 → SDRAM)
 
-Between the CPU registers and external SDRAM sit three fast on-chip memory blocks:
+Three on-chip memory blocks sit between CPU registers and external SDRAM:
 
-* **L1P (32 KB)**: Direct-mapped program cache (**32-byte line** = 8 instructions).
-* **L1D (32 KB)**: **2-way set-associative** data cache (**64-byte line** = 16 `float32` samples).
-* **L2 (256 KB)**: **4-way set-associative** shared program/data cache (**128-byte line** = 32 `float32` samples).
+- **L1P (`32 KB`):** Direct-mapped program cache (`32`-byte line = 8 instructions).
+- **L1D (`32 KB`):** 2-way set-associative data cache (`64`-byte line = 16 `float32` samples).
+- **L2 (`256 KB`):** 4-way set-associative unified cache/SRAM (`128`-byte line = 32 `float32` samples).
 
-When your code loads (`LDW`) a delay sample from `instance[3]`, the chip checks **L1D → L2 → EMIFB/SDRAM**:
+When `Fx_*` loads a sample (`LDW`), the hardware checks **L1D → L2 → EMIFB/SDRAM**:
 
-| Memory Tier | Size & Layout | Line Size | Approx. Latency | What Usually Lives Here |
+| Memory Tier | Size and Layout | Line Size | Approx. Latency | Typical Contents |
 |---|---|---|---|---|
-| **Registers (`A0..A31`, `B0..B31`)** | 64 × 32-bit registers (split `.A`/`.B` sides) | 4 B / 8 B (`LDW` / `LDDW`) | **1 cycle** (up to 2 loads/cycle via `.D1` + `.D2`) | Unpacked `instance[2]` filter state (`st_*`), block-rate constants (`k_*`), current sample |
-| **L1D Cache** | 32 KB, **2-way** | **64 B** (16 floats) | **1 cycle** (`4` delay slots hidden by `SPLOOP`) | `ctx[1]` 16-frame stereo bus (`128 B`), `instance[1]` `coef[16]` (`64 B`), `instance[2]` state (`192 B`), stack (`B15`), active delay taps |
-| **L2 Cache / SRAM** | 256 KB, **4-way** | **128 B** (32 floats) | **~8–12 cycles** (L1D miss → L2 hit) | `.text` code, `.const` tables, short delay lines (`<= 32–64 KB`, e.g. pitch shifters, flangers) |
-| **EMIFB (16-bit SDRAM)** | 8 MB off-chip (`705,600 B` per slot at `instance[3]`) | Filled in **64 B / 128 B** lines | **~65–85 cycles** (page hit)<br>**~110–150+ cycles** (row conflict) | Long delays, loopers, multi-tap reverbs that don't fit in L2 |
+| **Registers** | 64 × 32-bit (`A0..A31`, `B0..B31`) | 4 B / 8 B | **1 cycle** (up to 2 loads/cycle) | Unpacked `instance[2]` state (`st_*`), block constants (`k_*`), active samples. |
+| **L1D Cache** | 32 KB, 2-way | **64 B** (16 floats) | **1 cycle** (4 delay slots hidden by `SPLOOP`) | `ctx[1]` bus (`128` B), `instance[1]` (`64` B), `instance[2]` (`192` B), stack (`B15`), active delay taps. |
+| **L2 Cache / SRAM** | 256 KB, 4-way | **128 B** (32 floats) | **~8–12 cycles** (L1D miss → L2 hit) | Firmware `ctx`, audio buses (`ctx[0..2]`), ramp buffers (`ctx[7..10]`), and per-slot parameter state in L2 SRAM (`STATIC-ONLY`, FW `1.20`); cached `.text`, `.const`, and short delay lines (`<= 32–64 KB`). |
+| **EMIFB SDRAM** | 8 MB off-chip (`705,600` B/slot) | 64 B / 128 B fills | **~65–85 cycles** (page hit)<br>**~110–150+ cycles** (row conflict) | Long delays, loopers, and multi-tap reverb tanks (6 contiguous slots = `4.04 MB`). |
 
-### How L1D Maps Addresses
+### 2.1 TI C674x Cache and Stack Rules
 
-Physically, the C6745's 2-way L1D cache is a 2D table of **`128` rows (sets) × `2` columns (ways)** (`256` rows if no L1D is reserved as SRAM), where each cell stores a `tag` and one **64-byte line (16 `float32` samples)**. On every memory access, the CPU slices the 32-bit pointer address into three fields—effectively using bits `12..6` as a hardware hash into the table:
+- **L1D is read-allocate only:** An L1D write miss does not fetch a 64-byte
+  line into L1D. It streams through the 4-entry write buffer to L2/SDRAM
+  without evicting hot L1D read lines. Sequential writes (`buf[wpos] = x`) do
+  not pollute L1D lines that hold active read taps (`buf[rpos]`).
+- **L2 is write-allocate:** L2 caches both reads and writes in 128-byte lines.
+- **Hot audio buses stay on-chip (`STATIC-ONLY`, FW `1.20`):** The firmware
+  places `ctx`, `ctx[0..2]`, and `ctx[7..10]` in on-chip L2 SRAM. Audio-bus
+  accesses do not stall on EMIFB/SDRAM.
+- **Stack memory depends on thread tier:** `Fx_*` runs in the audio Swi on the
+  shared TI SYS/BIOS system stack. Control handlers and `ctx+52..80` timers run
+  on dedicated Task stacks (as small as `2 KB`). Keep stack arrays small (see
+  [rtos-execution-model.md](rtos-execution-model.md)).
+
+### 2.2 L1D Address Mapping
+
+The 2-way L1D cache forms a table of **`128` sets (rows) × `2` ways (columns)**
+(`256` sets if no L1D is reserved as SRAM). Each cell holds one tag and one
+**64-byte line** (16 `float32` samples). The CPU splits every 32-bit address
+into three fields:
 
 ```
 31                    13 12          6 5            0
@@ -85,24 +127,34 @@ Physically, the C6745's 2-way L1D cache is a 2D table of **`128` rows (sets) × 
   "which 8 KB region?"    "which row?"  "byte 0..63"
 ```
 
-1. The CPU jumps directly to **one row**: `row = cache[Set_Index]` (it never searches other rows).
-2. It compares `Tag` against `row[0].tag` and `row[1].tag`:
-   * **Hit:** Return the float at `Offset` (1 cycle).
-   * **Miss:** Fetch 64 bytes (`16` floats) from L2/SDRAM and overwrite the older of `row[0]` or `row[1]`.
+1. The CPU selects one row: `row = cache[Set_Index]`.
+2. The CPU compares `Tag` against `row[0].tag` and `row[1].tag`.
+3. On a hit, the CPU returns the word at `Offset` in 1 cycle.
+4. On a miss, the CPU fetches 64 bytes from L2/SDRAM and replaces the older
+   way.
 
-### How much time do we have?
+### 2.3 Cycle Budget per Audio Block
 
-At 44.1 kHz with 16 stereo frames per block, the pedal calls your audio function every **362.8 microseconds** (`2,756.25` times/sec). At `~300–375 MHz`, the **entire 6-slot chain plus firmware** shares about `110,000–135,000` cycles per block (`~7,000–8,400` cycles per stereo sample).
-
-One uncached SDRAM row-conflict miss (`~120` cycles) costs as much time as **hundreds** of pipelined float multiplies and adds (`MPYSP` / `ADDSP`).
+At `44.1 kHz` with 16 stereo frames per block, the pedal calls `Fx_*` every
+**`362.8` microseconds** (`2,756.25` calls/sec). At `300`–`375 MHz`, the entire
+6-slot chain plus firmware shares `110,000`–`135,000` cycles per block
+(`~7,000`–`8,400` cycles per stereo sample). One SDRAM row-conflict miss
+(`~120` cycles) costs as much as hundreds of pipelined float multiplies and
+adds (`MPYSP` / `ADDSP`).
 
 ---
 
-## 3. EDMA3 (Background Transfers)
+## 3. EDMA3 and Cache Coherency
 
-The C6745 has an **EDMA3** DMA controller:
-* **Firmware**: Uses EDMA3 to copy 16-frame audio blocks between the **McASP** audio ports (ADC/DAC) and internal RAM in the background without stopping the DSP.
-* **`.ZD2` plugins**: Dynamically loaded `.ZD2` effects don't own EDMA channels or interrupts—they just read/write memory through the L1D and L2 caches. That's why cache-friendly access patterns matter so much.
+The TMS320C6745 includes an **EDMA3** DMA controller:
+
+- **Firmware audio I/O:** The firmware uses EDMA3 to transfer 16-frame audio
+  blocks between **McASP** (ADC/DAC) and internal RAM in the background.
+- **Direct physical access:** EDMA3 and peripheral controllers (McASP, SPI)
+  bypass L1D and L2 caches and access physical memory directly. The firmware
+  manages cache writeback and invalidation for its own DMA buffers.
+- **ZD2 plugins:** Dynamically loaded `.ZD2` effects do not own EDMA channels
+  or interrupts. They read and write memory through L1D and L2 caches.
 
 ---
 
@@ -130,45 +182,54 @@ The C6745 has an **EDMA3** DMA controller:
   └────────────────────────────────────────────────────────┘
 ```
 
-### Pattern A: Register-Only State (Filters, Drives, Dynamics)
+### 4.1 Pattern A: Register-Only State (Filters, Drives, Dynamics)
 
-* **How it works**: Copy `instance[2]` (`<= 188` bytes, at most 3 L1D lines) into local C variables (`st_*`) **once** before the 16-sample loop, and compute knob math (`sinf`, `rcp`, `expf`) once per block into locals (`k_*`).
-* **Cache behavior**: Inside `for (i0 = 0; i0 < 16; i0++)`, the **only** memory touches are `eff[i0]` (Left, 64 B = **1 L1D line**) and `eff[i0 + 16]` (Right, 64 B = **1 L1D line**), which are already hot in L1D.
-* **Cost**: **0 L1D misses, 0 L2 accesses, 0 SDRAM transfers** inside the sample loop.
+1. Copy `instance[2]` (`<= 188` B, at most 3 L1D lines) into local C variables
+   (`st_*`) before the 16-sample loop.
+2. Compute block-rate knob math (`sinf`, `rcp`, `expf`) once before the loop.
+3. Inside the loop, touch only `eff[i0]` (Left, 1 L1D line) and `eff[i0 + 16]`
+   (Right, 1 L1D line).
+4. **Result:** 0 L1D misses, 0 L2 accesses, and 0 SDRAM transfers inside the
+   sample loop.
 
-### Pattern B: Sequential Single/Dual-Tap Delay (`DELAY_C.ZD2`, Flangers, Echoes)
+### 4.2 Pattern B: Sequential Single- or Dual-Tap Delay
 
-* **How it works**: `wpos` steps forward by `+1` sample (`+4` bytes) per frame, and `buf[(wpos - D) & mask]` also steps forward by `+1` sample per frame.
-* **Cache behavior**:
-  * When a tap crosses a 16-sample (64-byte) boundary, it misses L1D once and loads a **64-byte line** containing **16 consecutive floats**.
-  * The other **15 frames** in that 16-sample block hit the same L1D line in 1 cycle.
-  * Even 4-point cubic interpolation (`i0 + 1` .. `i0 - 2`, 16 bytes wide) stays inside one L1D line 81% of the time (or two adjacent lines at a boundary).
-* **Cost**: At most **1 cache-line fill per tap per 16-sample block**. Even a `~100`-cycle SDRAM miss averages out to **`~6` cycles per sample**.
+1. Advance `wpos` by `+1` sample (`+4` bytes) per frame.
+2. Read `buf[(wpos - D) & mask]`, which also advances by `+1` sample per frame.
+3. Each tap misses L1D at most once per 16-sample block when it crosses a
+   64-byte boundary. The other 15 frames hit L1D in 1 cycle.
+4. Four-point cubic interpolation (`16` B wide) stays inside one L1D line 81%
+   of the time.
+5. **Result:** At most 1 cache-line fill per tap per block (`~6` cycles/sample
+   amortized even on an SDRAM miss).
 
-### Pattern C: 1D Search / Mini-WSOLA Pitch Shifters
+### 4.3 Pattern C: 1D Search / Mini-WSOLA Pitch Shifters
 
-* **How it works**: When a pitch grain crossfades, WSOLA searches `[-128..+128]` samples (`256` floats = `1,024` B = `16` L1D lines) to find the best phase match ($\sum_{k=0}^{15} |\text{ref}[k] - \text{cand}[k]|$).
-* **How to keep it fast**:
-  1. **Copy `ref[16]` to the stack once**: 16 floats = 64 bytes (1 L1D line) on `B15`, which stays hot in L1D instead of re-reading the ring buffer every candidate step.
-  2. **Coarse-then-fine search**: Scan coarsely across the 1,024-byte window first (warming those 16 L1D lines in order), then refine within `+-8` samples (`+-32` bytes) using lines already in L1D.
-  3. **At most 1 search per 16-frame block**: Prevents two pitch voices from both running searches in the same 0.36 ms block.
+A WSOLA grain crossfade searches `[-128..+128]` samples (`256` floats = `1,024`
+B = `16` L1D lines) to minimize $\sum_{k=0}^{15} |\text{ref}[k] - \text{cand}[k]|$.
 
-### Pattern D: Multi-Line Reverb Tanks & L1D Cache Hash Collisions
+1. Copy `ref[16]` (`64` B = 1 L1D line) to the stack (`B15`) once before the
+   search.
+2. Run a coarse scan across the `1,024`-byte window first to warm the 16 L1D
+   lines in order.
+3. Refine within `+-8` samples (`+-32` B) using lines already in L1D.
+4. Limit searches to at most 1 per 16-frame block.
 
-There is no `malloc()` in a `.ZD2` effect. The pedal gives you one flat SDRAM array (`float *sdram = (float *)dd[0]`), and you slice it into delay buffers with pointer offsets.
+### 4.4 Pattern D: Multi-Line Reverb Tanks and L1D Hash Collisions
 
-#### The power-of-two collision trap
+A `.ZD2` effect has no `malloc()`. You slice the flat `instance[3]` SDRAM array
+(`float *sdram = (float *)dd[0]`) with pointer offsets.
 
-Suppose a reverb slices `sdram` into **8 ring buffers of `1024` floats (`4096` B = `0x1000` B)**, all indexed by the same cursor `wpos`:
+#### Power-of-Two Collision Trap
+
+If a reverb places **8 ring buffers of `1024` floats (`4096` B = `0x1000` B)**
+back to back, all 4 even buffers share the same L1D Set Index (`bits 12..6`):
 
 ```c
 float *dline_0 = sdram + 0 * 1024;   // base + 0x0000
 float *dline_1 = sdram + 1 * 1024;   // base + 0x1000
 float *dline_2 = sdram + 2 * 1024;   // base + 0x2000
-...
 ```
-
-Look at the **Set Index** bits (`bits 12..6`) for the 4 even buffers at the same `wpos`:
 
 ```
 Address        | Tag (31..13) | Set Index (12..6) | Offset (5..0)
@@ -179,20 +240,25 @@ base + 0x4000  | ...010       | 0000000  (Set 0)  | 000000
 base + 0x6000  | ...011       | 0000000  (Set 0)  | 000000
 ```
 
-All 4 buffers hash to **`cache[0]`** (and the 4 odd buffers all hash to **`cache[64]`**), leaving the other 126 rows unused. Because `cache[0]` only holds 2 ways, touching all 4 buffers inside the sample loop overwrites the older lines before the next sample `wpos + 1` can reuse the other 15 floats—causing **conflict misses on every sample** instead of once every 16 samples.
+All 4 even buffers map to `cache[0]`, and all 4 odd buffers map to `cache[64]`.
+Because each set has only 2 ways, touching 4 buffers per sample evicts lines
+before `wpos + 1` can reuse the other 15 floats. This causes conflict misses on
+every sample.
 
-#### The fix: `+64`-byte (`+16`-float) array padding
+#### Fix: `+64`-Byte (`+16`-Float) Stride Padding
 
-Leave **1 unused cache line (`64` B = `16` floats)** of padding after each buffer (`1040`-float = `0x1040`-byte stride), while still wrapping accesses with `wpos & 1023u`:
+Add 1 unused cache line (`64` B = `16` floats) after each buffer (`1040`-float
+stride), while keeping `wpos & 1023u` for wrapping:
 
 ```c
 float * restrict dline_0 = sdram + 0u * 1040u;   // base + 0x0000
 float * restrict dline_1 = sdram + 1u * 1040u;   // base + 0x1040
 float * restrict dline_2 = sdram + 2u * 1040u;   // base + 0x2080
-...
 ```
 
-Adding `0x40` (`64` B) is the smallest increment that flips bit 6 (the lowest bit of **Set Index**) without breaking 64-byte cache-line alignment—costing only `512` B total for 8 buffers (`0.07%` of the slot)—and breaks the hash collision so each buffer lands in its own row:
+Adding `0x40` (`64` B) increments bit 6 (the lowest Set Index bit) and keeps
+64-byte alignment. It costs only `512` B across 8 buffers (`0.07%` of the
+slot):
 
 ```
 Address        | Tag (31..13) | Set Index (12..6) | Offset (5..0)
@@ -203,14 +269,20 @@ base + 0x4100  | ...010       | 0000100  (Set 4)  | 000000
 base + 0x6180  | ...011       | 0000110  (Set 6)  | 000000
 ```
 
-Now all 8 buffers use 8 separate rows (`cache[0, 2, 4, 6]` and `cache[65, 67, 69, 71]`). Each 64-byte fetch on sample `0` stays in L1D for samples `1..15` (**8 fetches per block instead of 128** — **16× fewer RAM stalls**).
+All 8 buffers now map to 8 separate sets (`cache[0, 2, 4, 6]` and
+`cache[65, 67, 69, 71]`). Fetches drop from 128 per block to 8 per block
+(**16× fewer RAM stalls**).
 
 ---
 
-## 5. Practical Rules for Writing Effects
+## 5. Practical Rules for Effect Authors
 
-1. **Unpack `instance[2]` into local variables before the 16-sample loop**: Don't load and store `state[k]` on every sample when it can sit in CPU registers.
-2. **Move knob math out of the sample loop**: Compute `sin`, `cos`, `tan`, `exp`, `log`, `pow`, and `1/x` once per 16-sample block, so the inner loop only does simple multiplies and adds.
-3. **Never space parallel power-of-two buffers by exact powers of two**: Pad the stride by `+64` bytes (`+16` floats, one L1D line) so parallel taps don't collide in the 2-way L1D cache (e.g. `1040`-float stride for `1024`-sample buffers).
-4. **Cap per-block SDRAM searches**: Cache any reference window on the stack (`B15`) once, and limit searches to at most one per 16-frame block.
-5. **Prefer small inline math over big `.const` lookup tables**: A random lookup into a large `.const` table can miss L1D (`~10` cycles from L2 or `~100` from SDRAM), while a few register instructions (`_rcpsp`, `_rsqrsp`, or a short polynomial) take a few cycles with zero cache misses.
+1. Unpack `instance[2]` into local C variables before the 16-sample loop.
+2. Move transcendental math (`sin`, `cos`, `tan`, `exp`, `log`, `pow`, `1/x`)
+   out of the 16-sample loop.
+3. Pad parallel power-of-two SDRAM buffers by `+64` bytes (`+16` floats) to
+   avoid 2-way L1D set collisions.
+4. Copy small search windows to the stack once and limit SDRAM searches to 1
+   per 16-frame block.
+5. Prefer short inline math (`_rcpsp`, `_rsqrsp`, or polynomials) over random
+   lookups in large `.const` tables.

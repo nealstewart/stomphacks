@@ -612,10 +612,17 @@ def load_manifest(path: Path) -> dict:
         problems.append(f"id '{m['id']}' must be 8 hex digits")
     else:
         idv = int(m["id"], 16)
-        if idv < 0x07000F07 and not m.get("allow_any_id"):
+        group = (idv >> 24) & 0xFF
+        byte98 = (idv >> 16) & 0xFF
+        low16 = idv & 0xFFFF
+        in_diy_band = (
+            (0x07000F07 <= idv <= 0x07000FFF)
+            or (byte98 == 0 and 0x01 <= group <= 0x1D and 0x1000 <= low16 <= 0xFFFF)
+        )
+        if not in_diy_band and not m.get("allow_any_id"):
             problems.append(
-                f"id {m['id']} < 07000f07: ids below are stock/used/"
-                "reserved; set allow_any_id to override")
+                f"id {m['id']} is outside DIY bands (07000f07..07000fff or "
+                "group 01..1d with low16 >= 1000); set allow_any_id to override")
     if not re.fullmatch(r"[A-Z0-9_]{1,8}", m["filename"]):
         problems.append("filename must be 1-8 chars of A-Z 0-9 _")
     # The 2-letter author-prefix rule (see AUTHOR_PREFIXES above). Only

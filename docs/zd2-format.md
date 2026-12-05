@@ -22,10 +22,21 @@ Header fields, in order:
 * `"ZDLF"` magic (4 bytes)
 * `length` (uint32le)
 * `checksum` (uint32le, CRC32, see below)
-* `target` (uint32le bitfield): which pedal models may load the effect.
-  Named bits are in zoomzt2.py's `targets` BitStruct (e.g. `ms-50g+` =
-  0x0080).
-* 73 unknown bytes
+* `target` (uint32le bitfield): selects which pedal models can load the effect.
+  Bit `0x0080` (bit 7) is the shared MS-50G+ / MS-60B+ / MS-70CDR+ target bit
+  (confirmed across all 149 stock MS-70CDR+ files: 145 set `0x0090`, 4 set
+  `0x0080`, and the bitwise AND of all 149 files is `0x0080`).
+* 73-byte model-compatibility block (`offset 16..88`, `h73[0..72]`):
+  * `h73[0..7]`: four `uint16le` presence flags (`0` or `1`), paired 1-to-1
+    with the four 16-byte entries below.
+  * `h73[8..71]`: four 16-byte model sub-entries (first byte `0x80` when its
+    flag is `1`; all zero otherwise). Across the 149 MS-70CDR+ files, slot 0 is
+    set on `149/149`, slot 1 on `56/149`, slot 2 on `105/149`, and slot 3 on
+    `0/149`.
+  * `h73[72]` (`offset 0x58`): 1-byte unit/slot width (`1` on 139 effects, `2`
+    on 10 multi-unit/GEQ/dual effects).
+  * Zeroing all 73 bytes is hardware-proven to load and run on MS-70CDR+
+    firmware `1.20`.
 * `version` (4 ascii chars, e.g. "1.00")
 * `group` (1 byte)
 * `id` (uint32le), see [effect-ids.md](effect-ids.md)
@@ -43,7 +54,7 @@ Sections, in order (confirmed by hex inspection of stock effects):
 | `INFO` | 16-byte payload + a trailing float32le `dspload`, see below |
 | `DATA` | The DSP code blob, a TI C6000 ELF file (optional; a few effects have none) |
 | `INF2`, `CCOE`, `PRMJ`, `PRME` | Optional. `PRME`/`PRMJ` = English/Japanese parameter definitions; the payload is JSON text (`{"Parameters":[...]}`), although upstream tooling historically calls it "xml" |
-| (trailer) | 16 unknown bytes |
+| (trailer) | 16-byte padding trailer (not covered by CRC32). Across all `149/149` stock MS-70CDR+ files, every trailer is a consecutive 16-byte slice of unseeded MSVC `rand() & 0xff` (`srand(1)`). It is random padding—not a hash or signature—and cleanroom builds safely zero it. |
 
 ### The INFO section
 
@@ -116,9 +127,6 @@ proceed on a byte-exact result.
 
 ## Needs investigating
 
-* The 73 unknown header bytes and the 16-byte trailer: semantics
-  undecoded (the build pipeline ships the undecoded fields zeroed, which
-  is hardware-proven to load and run; see the release-checklist caveat
-  in [ip-and-licensing.md](ip-and-licensing.md)).
-* The MS-70CDR+ bit in the `target` bitfield is inferable from stock
-  files; document it explicitly here once double-checked.
+* Whether the desktop Guitar Lab app filters effects using the 73-byte
+  model-compatibility block (`offset 16..88`) or the 3 opaque category bytes
+  (`offset 122..124`). Zeroing both is hardware-proven on the MS-70CDR+ itself.
