@@ -17,6 +17,34 @@
 
 ---
 
+## Sources and Provenance
+
+Every fact in this document comes from one of four sources:
+
+1. **Public Texas Instruments documentation** (RTOS rules, SPI, and cache):
+   - [SYS/BIOS (TI-RTOS Kernel) User's Guide (SPRUEX3)](https://www.ti.com/lit/pdf/spruex3):
+     calling-context rules for Task-only synchronization and driver calls.
+   - [TMS320C6745/C6747 Technical Reference Manual (SPRUH91)](https://www.ti.com/lit/pdf/spruh91)
+     and
+     [TMS320C674x DSP Cache User's Guide (SPRUG82)](https://www.ti.com/lit/pdf/sprug82):
+     SPI/EDMA peripheral transfers and L1D/L2 cache coherency with SDRAM.
+2. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
+   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
+   `1.20` updater and reconstructed its L2 SRAM and EMIFB SDRAM layout. We
+   audited all 63 populated entries (`ctx[0..62]`) in the `ctx` initializer,
+   the `instance[0]` 84-byte parameter table, the `instance[3]` SDRAM layout,
+   the `.ZIC` icon buffer lock, and the UI/LCD task's `160×128` double buffers.
+3. **Static analysis of the 149 stock MS-70CDR+ `.ZD2` files (`STATIC-ONLY`):**
+   We read back all 149 stock `.ZD2` effects from an MS-70CDR+ with firmware
+   `1.20`. We checked every `w9` (`GetString`) handler and `effectTypeImageInfo`
+   table for UI or framebuffer references.
+4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
+   We installed clean-room effects with blank in-blob `picEffectType` buffers
+   and custom `.ZIC` files with `tools-pedal/pedal_diy.py`. The pedal displayed
+   the `.ZIC` icon on screen and ignored the blank `picEffectType` bitmap.
+
+---
+
 ## 1. Summary
 
 Static inspection of the firmware `1.20` `ctx` initializer and slot data
@@ -30,7 +58,7 @@ subsystem:
   LCD draw function.
 - **No pointer chain from `instance[0..3]`:**
   - `instance[0]` indexes an 84-byte (`0x54`) per-slot parameter table in L2
-    SRAM via `ctx[40]` (`get_param`). It contains no UI pointers.
+    SRAM with `ctx[40]` (`get_param`). It contains no UI pointers.
   - `instance[3]` points to the slot's 705.6 KB SDRAM delay descriptor. The two
     `2,560`-byte (`160×128` 1-bit) LCD buffers sit after slot 5's delay buffer
     only by linker placement. No pointer links `instance[3]` to them.
@@ -59,13 +87,13 @@ subsystem:
 > other firmware versions and other MS Plus models.
 
 1. **Firmware-version pinning:** Internal LCD buffer addresses and SPI routines
-   apply only to MS-70CDR+ firmware `1.20`. Any bench-only probe must verify a
-   multi-pointer fingerprint (`ctx` base, `ctx[40]`, `ctx[43]`, and `ctx[44]`)
-   and fail closed to a no-op on mismatch.
-2. **Execution-context violation:** Calling Task-only SPI routines from the
-   audio Swi (`Fx_*`) triggers RTOS exceptions.
-3. **Cache coherency:** DSP writes to SDRAM can stay in L1D/L2 cache and fail
-   to reach SPI DMA transfers without explicit cache writeback.
+   apply only to MS-70CDR+ firmware `1.20`. A bench-only probe must check a
+   multi-pointer fingerprint (`ctx` base, `ctx[40]`, `ctx[43]`, and `ctx[44]`).
+   If the check fails, the probe must return without action.
+2. **Execution-context violation:** Task-only SPI routines cause RTOS
+   exceptions if you call them from the audio Swi (`Fx_*`).
+3. **Cache coherency:** DSP writes to SDRAM can stay in L1D/L2 cache. Without
+   explicit cache writeback, SPI DMA transfers do not read the updated data.
 4. **UI overwrite race:** The UI/LCD task owns the framebuffer and overwrites
    external pixel writes on the next redraw.
 
@@ -73,8 +101,7 @@ subsystem:
 
 ## 4. Open Verification Items
 
-The following items are `STATIC-ONLY` and require hardware verification before
-reliance:
+These items are `STATIC-ONLY`. Test them on hardware before you rely on them:
 
 - [ ] Whether any screen on the MS-70CDR+ reads `picEffectType` inside
       `effectTypeImageInfo`.
