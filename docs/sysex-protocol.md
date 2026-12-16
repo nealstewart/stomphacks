@@ -18,27 +18,6 @@
 
 ---
 
-## Sources and Provenance
-
-Every fact in this document comes from one of three sources:
-
-1. **Community USB-MIDI documentation:**
-   - [mungewell/zoom-zt2](https://github.com/mungewell/zoom-zt2) and
-     [thammer/zoom-explorer](https://github.com/thammer/zoom-explorer):
-     Zoom SysEx framing (`F0 52 00 <DevID> ... F7`), device IDs (`0x6E` for
-     MS-70CDR+), file-transfer commands, and patch/parameter SysEx formats.
-2. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
-   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
-   `1.20` updater and reconstructed its loaded memory map. We inspected the
-   USB-MIDI SysEx RX command dispatcher to map top-level opcodes, subcommands,
-   and edit-buffer versus flash-write boundaries.
-3. **Hardware USB-MIDI captures on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
-   We verified message framing, PC-mode and file-session transfers, Autosave
-   toggle commands, and safe install/readback workflows with `tools-pedal/` on
-   an MS-70CDR+ running firmware `1.20`.
-
----
-
 ## 1. Message Framing (`VERIFIED-HW`)
 
 Every Zoom SysEx message uses this frame:
@@ -196,3 +175,24 @@ The following items are `STATIC-ONLY` and require hardware verification on a sto
 - [x] Confirm `64 20 00 <slot> 01 <5×7-bit effect_id>` loads a freshly installed DIY effect without a reboot. (`VERIFIED-HW` on MS-70CDR+ fw `1.20` across 38/38 freshly installed DIY effects.)
 - [x] Confirm `64 20 00 64 07 <slot>` and `64 20 00 64 08 <slot>` insert and delete slots cleanly with Autosave OFF. (`VERIFIED-HW` on MS-70CDR+ fw `1.20`; both reply with `64 12` dump.)
 - [ ] Confirm whether `64 14` (`64 15` reply) carries any runtime status beyond firmware/preset version strings.
+
+---
+
+## Sources and Provenance
+
+Every fact in this document comes from one of three sources:
+
+1. **Community USB-MIDI documentation:**
+   - [mungewell/zoom-zt2](https://github.com/mungewell/zoom-zt2) and
+     [thammer/zoom-explorer](https://github.com/thammer/zoom-explorer):
+     Zoom SysEx framing (`F0 52 00 <DevID> ... F7`), device IDs (`0x6E` for
+     MS-70CDR+), file-transfer commands, and patch/parameter SysEx formats.
+2. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
+   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
+   `1.20` updater and reconstructed its loaded memory map. We inspected the
+   USB-MIDI SysEx RX command dispatcher to map top-level opcodes, subcommands,
+   and edit-buffer versus flash-write boundaries.
+3. **Hardware USB-MIDI captures on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
+   We verified message framing, PC-mode and file-session transfers, Autosave
+   toggle commands, and safe install/readback workflows with `tools-pedal/` on
+   an MS-70CDR+ running firmware `1.20`.
