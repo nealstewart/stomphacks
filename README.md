@@ -324,6 +324,9 @@ The commands, in order, one at a time, checking each result before the next:
   walkthrough: the manifest, the kernel rules, what build/REPORT.md proves.
 * [docs/zd2-abi.md](docs/zd2-abi.md) - how effect code talks to the pedal
   firmware: the entry points, the coefficient and state layout, the audio bus.
+* [docs/lcd-ui-isolation.md](docs/lcd-ui-isolation.md) - static audit of the
+  `160×128` SPI LCD subsystem, display ownership, and ZD2 UI isolation
+  (MS-70CDR+ 1.20).
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will
